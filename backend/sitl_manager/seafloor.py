@@ -98,10 +98,14 @@ MAVLINK_RANGEFINDER = 10.0
 RANGEFINDER_PARAMS: Dict[str, float] = {
     "RNGFND1_TYPE": MAVLINK_RANGEFINDER,
     "RNGFND1_ORIENT": 25.0,
-    "RNGFND1_MIN": 0.2,
-    "RNGFND1_MAX": 100.0,
 }
 RANGEFINDER_OFF: Dict[str, float] = {"RNGFND1_TYPE": 0.0}
+
+# The limits were renamed in ArduPilot 4.7, from centimetres to metres. A firmware that is left
+# with them unset defaults to a few metres of range, which would have the autopilot call anything
+# deeper out of range, so whichever pair it has is written.
+RANGEFINDER_LIMITS_M: Dict[str, float] = {"RNGFND1_MIN": 0.2, "RNGFND1_MAX": 100.0}
+RANGEFINDER_LIMITS_CM: Dict[str, float] = {"RNGFND1_MIN_CM": 20.0, "RNGFND1_MAX_CM": 10000.0}
 
 # BlueOS's Ping service sends ten readings a second, and the autopilot drops a MAVLink rangefinder
 # that goes half a second without one, so the sounding loop does nothing that can stall it: the
@@ -569,7 +573,28 @@ def rangefinder_params() -> Dict[str, float]:
     the apply job writes these along with the preset rather than leaving the sonar to need a
     restart of its own afterwards.
     """
-    return dict(RANGEFINDER_PARAMS) if _configured().enabled else {}
+    # Both pairs of limits: the job skips whichever the firmware does not have, as it does any
+    # parameter from another ArduPilot version.
+    if not _configured().enabled:
+        return {}
+    return {**RANGEFINDER_PARAMS, **RANGEFINDER_LIMITS_M, **RANGEFINDER_LIMITS_CM}
+
+
+def rangefinder_setup(metric: bool) -> Dict[str, float]:
+    """The rangefinder parameters for a firmware that names its limits in metres, or in centimetres."""
+    return {**RANGEFINDER_PARAMS, **(RANGEFINDER_LIMITS_M if metric else RANGEFINDER_LIMITS_CM)}
+
+
+async def _metric_limits() -> bool:
+    """Whether the firmware names its rangefinder limits in metres, as 4.7 and later do.
+
+    A name the firmware does not have is never answered, which looks the same as an answer lost
+    to another client, so the older name is asked for too before deciding. A firmware that answers
+    neither is taken to be a current one.
+    """
+    if await mavlink.get_param("RNGFND1_MAX", timeout=1.0, attempts=2) is not None:
+        return True
+    return await mavlink.get_param("RNGFND1_MAX_CM", timeout=1.0, attempts=2) is None
 
 
 def state() -> SonarState:
@@ -612,9 +637,11 @@ async def apply(wanted: SonarSettings) -> str:
 
     _start()
     before = await mavlink.get_param("RNGFND1_TYPE", attempts=2)
-    _, unverified = await mavlink.set_params_verified(RANGEFINDER_PARAMS, attempts=2)
+    _, unverified = await mavlink.set_params_verified(rangefinder_setup(await _metric_limits()), attempts=2)
     if "RNGFND1_TYPE" in unverified:
         raise RuntimeError("The autopilot did not take RNGFND1_TYPE, so it cannot read the sonar.")
+    if unverified:
+        logger.warning(f"The sonar's rangefinder left {', '.join(unverified)} unconfirmed")
     if before is not None and mavlink.values_match(before, MAVLINK_RANGEFINDER):
         _rangefinder_ready = True
         return f"Sounding '{wanted.seafloor}'."
@@ -719,6 +746,14 @@ if __name__ == "__main__":
     assert abs(lat_fast * METERS_PER_DEGREE - 2.0) < 1e-6
     lat_stale, _ = extrapolate(moving, 160.0, 1.0)
     assert abs(lat_stale * METERS_PER_DEGREE - EXTRAPOLATE_LIMIT) < 1e-6
+
+    # Each firmware gets the limits it names, both meaning 20 cm to 100 m, and the preset path
+    # carries both pairs since it skips the one a firmware lacks.
+    metric, legacy = rangefinder_setup(True), rangefinder_setup(False)
+    assert metric["RNGFND1_MIN"] * 100 == legacy["RNGFND1_MIN_CM"] == MIN_DISTANCE_CM
+    assert metric["RNGFND1_MAX"] * 100 == legacy["RNGFND1_MAX_CM"]
+    assert "RNGFND1_MAX_CM" not in metric and "RNGFND1_MAX" not in legacy
+    assert metric["RNGFND1_TYPE"] == legacy["RNGFND1_TYPE"] == MAVLINK_RANGEFINDER
 
     # Readings stay inside what the Ping can report.
     assert measure(500.0, 1.0, SonarNoise.OFF) == (MAX_DISTANCE_CM, 100)
