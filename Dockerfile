@@ -39,7 +39,7 @@ ENV SITL_POWER_PACK_FILE=/app/persistent/battery_pack.json
 ENV SITL_SEAFLOOR_DIR=/app/persistent/seafloors
 ENV SITL_SONAR_FILE=/app/persistent/sonar.json
 
-LABEL version="0.3.3"
+LABEL version="0.4.0"
 
 # Map container port 80 to a free host port and bridge to the vehicle network so the
 # extension can reach BlueOS services via host.docker.internal. The Binds entry persists
